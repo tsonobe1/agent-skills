@@ -1,6 +1,7 @@
 ---
 name: hypothesis-and-evidence
 description: Express and challenge user-owned hypotheses, define verification before implementation, and report evidence and AI decisions. Use when discussing features or designs, writing specs or issues, starting substantive implementation work, or reviewing its results.
+disable-model-invocation: true
 ---
 
 # Hypothesis and Evidence

@@ -1,6 +1,7 @@
 ---
 name: grilling
 description: Grill the user relentlessly about a plan, decision, or idea. Use when the user wants to stress-test their thinking, or uses any 'grill' trigger phrases.
+disable-model-invocation: true
 ---
 
 For feature or design discussions, also use [Hypothesis and Evidence](../hypothesis-and-evidence/SKILL.md) to distinguish the user's hypothesis from facts and AI assumptions, and add counterarguments, blind spots, and a premortem to the interview below. Carry the findings forward without replacing this skill's existing questions, branches, or completion rules.

@@ -1,6 +1,7 @@
 ---
 name: workflow
 description: Shared collaboration workflow for implementing one TODO case at a time (t-wada style classical TDD). Assumes plan and TODO list are already agreed. Includes explicit review gates and repository-specific pre-commit checks.
+disable-model-invocation: true
 ---
 
 # Workflow

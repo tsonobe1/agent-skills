@@ -1,6 +1,7 @@
 ---
 name: test-case-principles
 description: Repo-independent principles for designing behavior-focused test cases. Use when drafting, reviewing, or refactoring tests; deciding what cases to write; reducing implementation-coupled tests; or applying classical TDD test design.
+disable-model-invocation: true
 ---
 
 # Test Case Principles

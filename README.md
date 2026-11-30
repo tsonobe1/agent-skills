@@ -12,7 +12,8 @@ Grok: ~/.grok/skills/<name>     -> このリポジトリの skills/<name>
 
 pstackのリンク先は`.generated/pstack/<host>/skills/<name>`です。
 同じ名前のMatt版は`matt-tdd`・`matt-teach`へ改名し、ほかのMatt版も残しています。
-通常はpstackの`poteto-mode`を使い、Matt版の進行手順は明示的に選びます。
+通常はpstackの`poteto-mode`を使い、Matt版と重複するローカルの進行手順は明示的に選びます。
+既存スキルは保持し、自動選択とpstackの追加必須工程から外しています。
 Codexがプラグインの名前空間を付ける場合は`$pstack:poteto-mode`、
 フラットな名前を表示する環境では`poteto-mode`を選びます。
 
@@ -24,8 +25,10 @@ Codexがプラグインの名前空間を付ける場合は`$pstack:poteto-mode`
 `vendor/pstack/LICENSE`に保存しています。公式ソースは直接編集せず、
 実行環境の違いは`runtime-templates/`で管理します。
 
-Ugenなどの対象repoが、build・test・PR・データ保護・終了処理の正本です。
+pstackが計画・設計・実装・テスト設計・レビュー・PRの進行を決めます。
+Ugenなどの対象repoは、仕様・実行コマンド・検証と統合の合否条件・安全な終了処理の正本です。
 生成した各スキルとworkerは、この実行契約を先に読みます。
+文章は本人の指定と対象repoのテンプレートに合わせます。
 モデルはその環境で使えるものを選び、利用できないvendorや未確認の実操作を
 実施済みと扱いません。model設定・権限・自動運転hookは自動変更しません。
 
@@ -37,7 +40,7 @@ Ugenなどの対象repoが、build・test・PR・データ保護・終了処理�
 python3 scripts/check-codex-discovery.py
 ```
 
-`--check`は生成物と全配布先を確認し、配布先のリンクを変更しません。
+`--check`は生成計画と全配布先を確認し、利用中の生成物とリンクを変更しません。
 管理記録とリンク先からこのrepoが所有すると確認できない衝突は、上書きせず停止します。
 生成した`.generated/`はGit対象外です。モデルを使う実作業と、スキルの検出確認は別です。
 

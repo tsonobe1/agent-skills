@@ -1,6 +1,7 @@
 ---
 name: tdd-review
 description: Use when implementation changes add, modify, or delete tests and the test quality needs to be checked against test-case-principles. This is not a general code review.
+disable-model-invocation: true
 ---
 
 # TDD Review

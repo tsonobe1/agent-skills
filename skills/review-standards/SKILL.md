@@ -1,6 +1,7 @@
 ---
 name: review-standards
 description: Review changed code for correctness, contract integrity, failure handling, and maintainability using repository-specific standards. Use for routine implementation reviews.
+disable-model-invocation: true
 ---
 
 # Review Standards
