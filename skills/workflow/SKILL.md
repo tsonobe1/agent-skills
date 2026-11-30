@@ -23,7 +23,7 @@ Execute implementation with a strict one-case TDD cadence, using explicit review
 
 ## Invocation
 
-Use this interactive cadence only when the user explicitly requests it. Routine implementation follows the repository guide and `tdd` without the per-step human review gates. Resolve lint, format, and unused-code commands through the repository's platform-specific guide; a native-only change does not require Electron checks.
+Use this interactive cadence only when the user explicitly requests it. Routine implementation follows the repository guide and `matt-tdd` without the per-step human review gates. Resolve lint, format, and unused-code commands through the repository's platform-specific guide; a native-only change does not require Electron checks.
 
 When starting work, the user says:
 

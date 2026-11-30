@@ -14,7 +14,7 @@ If acceptance criteria change during implementation, state the before/after beha
 
 A brief acknowledgement such as `y` authorizes only the immediately named gate. Do not infer permission to commit, push, open, ready, or merge a pull request, expand scope, or clean up worktrees.
 
-Use /tdd for testable behavior, reusing approved contracts and existing public boundaries.
+Use /matt-tdd for testable behavior, reusing approved contracts and existing public boundaries.
 
 Choose verification from the repository guide for the changed surface. Reuse successful evidence while the tested content and environment remain applicable. Broaden or repeat checks only for new changes, failures, or unresolved risks; run a full suite when those risks or the repository require it. Documentation-only work normally needs diff and reference checks, not product tests.
 
