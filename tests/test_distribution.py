@@ -128,6 +128,92 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(home.exists() for home in self.homes.values()))
 
+    def test_check_after_install_preserves_the_installed_runtime(self):
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtimes = [home / "skills/poteto-mode/../../runtime.md" for home in self.homes.values()]
+        before = [path.read_bytes() for path in runtimes]
+        common = self.root / "runtime-templates/common.md"
+        common.write_text(common.read_text() + "\nChanged runtime contract.\n")
+
+        result = self.sync("--check")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([path.read_bytes() for path in runtimes], before)
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all(b"Changed runtime contract." in path.read_bytes() for path in runtimes))
+
+    def test_rejected_publish_preserves_the_installed_runtime(self):
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtimes = [home / "skills/poteto-mode/../../runtime.md" for home in self.homes.values()]
+        before = [path.read_bytes() for path in runtimes]
+        common = self.root / "runtime-templates/common.md"
+        common.write_text(common.read_text() + "\nChanged runtime contract.\n")
+        local = self.root / "skills/new-check"
+        local.mkdir()
+        (local / "SKILL.md").write_text("---\nname: new-check\ndescription: Local\n---\n")
+        collision = self.homes["grok"] / "skills/new-check"
+        collision.mkdir()
+        (collision / "personal.txt").write_text("keep")
+
+        result = self.sync()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([path.read_bytes() for path in runtimes], before)
+        self.assertEqual((collision / "personal.txt").read_text(), "keep")
+
+    def test_check_validates_templates_without_changing_the_installed_runtime(self):
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtimes = [home / "skills/poteto-mode/../../runtime.md" for home in self.homes.values()]
+        before = [path.read_bytes() for path in runtimes]
+        common = self.root / "runtime-templates/common.md"
+        common.write_text(common.read_text() + "\nChanged runtime contract.\n")
+        (self.root / "runtime-templates/grok.md").unlink()
+
+        result = self.sync("--check")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([path.read_bytes() for path in runtimes], before)
+
+    def test_generated_runtime_files_are_readable(self):
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for host in self.homes:
+            runtime = self.root / ".generated/pstack" / host / "runtime.md"
+            self.assertEqual(runtime.stat().st_mode & 0o777, 0o644, host)
+
+    def test_bundled_entrypoints_start_without_permission_errors(self):
+        for skill in ("statechart", "poteto-mode", "show-me-your-work"):
+            shutil.copytree(SOURCE / "vendor/pstack/skills" / skill / "scripts",
+                            self.vendor / "skills" / skill / "scripts")
+            entry = self.vendor / "skills" / skill / "SKILL.md"
+            if not entry.exists():
+                entry.write_text("---\nname: " + skill + "\ndescription: Example\n---\n")
+        self.write_manifest()
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = self.homes["codex"] / "skills"
+        log = Path(self.temp.name) / "decisions.tsv"
+        result = subprocess.run([str(directory / "show-me-your-work/scripts/log.sh"),
+                                 str(log), "fix", "preserve runtime", "dry run", "regression", "pass"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\tfix\tpreserve runtime\tdry run\tregression\tpass\n", log.read_text())
+        result = subprocess.run([str(directory / "statechart/scripts/statechart")],
+                                capture_output=True, text=True, timeout=20)
+        self.assertIn(result.returncode, (2, 127), result.stderr)
+        self.assertIn("statechart", result.stderr)
+        empty_bin = Path(self.temp.name) / "empty-bin"
+        empty_bin.mkdir()
+        result = subprocess.run([str(directory / "poteto-mode/scripts/watch-pr/watch-pr"), "--help"],
+                                env=dict(self.env, PATH=str(empty_bin)),
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertIn("bun", result.stderr)
+
     def test_repeat_publication_keeps_unmanaged_skills(self):
         result = self.sync()
         self.assertEqual(result.returncode, 0, result.stderr)

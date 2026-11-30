@@ -15,14 +15,16 @@ ROOT = Path(__file__).resolve().parents[1]
 HOSTS = ("codex", "claude", "grok")
 
 
-def write_atomic(path, data):
+def write_atomic(path, data, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and path.read_bytes() == data:
+        path.chmod(mode)
         return
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pstack-")
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
+            os.fchmod(stream.fileno(), mode)
         os.replace(temporary, path)
     finally:
         if os.path.lexists(temporary):
@@ -63,6 +65,7 @@ def with_adapter(text, relative_path, router=False):
 
 def generate(source, host):
     output = ROOT / ".generated/pstack" / host
+    files = {}
     for original in source.rglob("*"):
         if not original.is_file():
             continue
@@ -79,22 +82,21 @@ def generate(source, host):
         elif relative.parts[0] == "agents" and original.suffix == ".md":
             data = with_adapter(data.decode(), "../runtime.md").encode()
         destination = output / relative
-        write_atomic(destination, data)
-        if original.stat().st_mode & 0o111:
-            destination.chmod(destination.stat().st_mode | 0o111)
+        mode = 0o755 if data.startswith(b"#!") or original.stat().st_mode & 0o111 else 0o644
+        files[destination] = (data, mode)
     common = (ROOT / "runtime-templates/common.md").read_text()
     mapping = (ROOT / "runtime-templates" / (host + ".md")).read_text()
-    write_atomic(output / "runtime.md", (mapping + "\n" + common).encode())
-    skills = {path.parent.name: path.parent for path in (output / "skills").glob("*/SKILL.md")
-              if (source / "skills" / path.parent.name / "SKILL.md").is_file()}
+    files[output / "runtime.md"] = ((mapping + "\n" + common).encode(), 0o644)
+    skills = {path.parent.name: output / "skills" / path.parent.name
+              for path in (source / "skills").glob("*/SKILL.md")}
     if host == "codex":
         for name, path in skills.items():
             metadata = ("interface:\n  display_name: " + json.dumps("Pstack " + name) +
                         "\n  short_description: " + json.dumps(("Pstack: " + name)[:64]) +
                         "\npolicy:\n  allow_implicit_invocation: " +
                         ("true" if name == "poteto-mode" else "false") + "\n")
-            write_atomic(path / "agents/openai.yaml", metadata.encode())
-    return skills
+            files[path / "agents/openai.yaml"] = (metadata.encode(), 0o644)
+    return skills, files
 
 
 def read_state(path):
@@ -153,7 +155,7 @@ def main():
     local = {path.parent.name: path.parent for path in (ROOT / "skills").glob("*/SKILL.md")}
     plans = []
     for host in HOSTS:
-        skills = generate(source, host)
+        skills, generated = generate(source, host)
         collisions = local.keys() & skills.keys()
         if collisions:
             raise ValueError("Move replaced local skills out of skills/: " + ", ".join(sorted(collisions)))
@@ -173,9 +175,11 @@ def main():
         old_files = read_state(file_state) if host == "codex" else set()
         for name in files.keys() | old_files:
             check_target(directory / name, files.get(name), old_files)
-        plans.append((host, directory, state, previous, desired, removed, file_state, old_files, files))
-    for host, directory, state, previous, desired, removed, file_state, old_files, files in plans:
+        plans.append((host, directory, state, previous, desired, removed, file_state, old_files, files, generated))
+    for host, directory, state, previous, desired, removed, file_state, old_files, files, generated in plans:
         if not arguments.check:
+            for path, (data, mode) in generated.items():
+                write_atomic(path, data, mode)
             for name, path in desired.items():
                 publish_link(directory / name, path, previous)
             for name in removed:
