@@ -1,6 +1,7 @@
 ---
 name: session-resume-check
 description: Reconstruct current repo progress after reconnecting to a terminal or ssh session. Use when the user asks what has been done, what is uncommitted, what is verified, what changed since the last commit, or what the next safe step is after reconnecting.
+disable-model-invocation: true
 ---
 
 # Session Resume Check

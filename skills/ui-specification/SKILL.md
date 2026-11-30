@@ -1,6 +1,7 @@
 ---
 name: ui-specification
 description: Resolve and record UI presentation and interaction decisions before defining UI work, creating implementation issues, or implementing UI changes, including ordinary requests without a named skill.
+disable-model-invocation: true
 ---
 
 # UI specification
