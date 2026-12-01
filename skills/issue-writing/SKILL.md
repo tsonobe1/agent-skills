@@ -11,7 +11,7 @@ description: Draft, revise, or review Issue titles, bodies, and comments using r
 
 1. [structured-writing](../structured-writing/SKILL.md)を読み、文章の共通原則を適用する。
 2. 対象リポジトリの作成ガイドと、今回使うIssueテンプレートを読む。見出し・順序・必須欄・任意欄はテンプレートを正本とする。テンプレートがない場合は、リポジトリの規約と依頼の形式に従う。
-3. 仮説や事前の検証計画を扱うときは、[hypothesis-and-evidence](../hypothesis-and-evidence/SKILL.md)を読む。検証の強さと完了判断は、対象リポジトリの検証ルールに従う。
+3. 既存の検討記録を読み、合意済みの仮説・完了条件・検証計画を引き継ぐ。検証の強さと完了判断は、対象リポジトリの検証ルールに従う。
 
 このスキルは文章の作成と確認を扱う。公開・ラベル・状態変更などの操作は、依頼の範囲とリポジトリの運用手順に従う。
 
