@@ -38,6 +38,7 @@ description: Draft, revise, or review pull request titles, bodies, and comments 
 ## 画像
 
 - 変更内容の近くに、条件を揃えた変更前後の画像やGIFを置く。テンプレートの掲載位置に従う。
+- GitHubのPRに動画を添付するときは、`gh pr edit --attach` を使い、`gh pr view --json body` で添付した動画へのリンクがPR本文にあることを確認する。
 - 「ホスト上の実行画面」「VM内の実行画面」「オフスクリーン描画」「モック」を区別する。種別と実行・生成環境は「オフスクリーン描画 / VM」のような小見出しで示す。
 - テーマ・ウィンドウサイズ・表示データなどの詳しい条件は、画像の近くの折りたたみに短いラベルで記載し、句点を付けない。
 
