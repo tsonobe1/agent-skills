@@ -38,7 +38,9 @@ description: Draft, revise, or review pull request titles, bodies, and comments 
 ## 画像
 
 - 変更内容の近くに、条件を揃えた変更前後の画像やGIFを置く。テンプレートの掲載位置に従う。
-- GitHubのPRに動画を添付するときは、`gh pr edit --attach` を使い、`gh pr view --json body` で添付した動画へのリンクがPR本文にあることを確認する。
+- GitHubのPRに動画を添付するときは、最初に `command -v gh` と `gh --version` で使う実行ファイルとバージョンを確認する。`gh pr edit --help` に `--attach` があることも確認する。公式版では GitHub CLI 2.99.0 から使える。
+  - 古い版や `--attach` のない版しか見つからない場合は、[GitHub CLI の公式リリース](https://github.com/cli/cli/releases)から現在のOS・CPUに合う対応版を作業用フォルダに取得し、公開されたSHA-256を照合する。作業用の実行ファイルを絶対パスで指定し、バージョンとフラグを確認する。
+  - 対応版の `gh pr edit --attach` で添付し、`gh pr view --json body` で添付した動画へのリンクがPR本文にあることを確認する。作業用の対応版を使えば、通常の `gh` の設定やインストールを変える必要はない。
 - 「ホスト上の実行画面」「VM内の実行画面」「オフスクリーン描画」「モック」を区別する。種別と実行・生成環境は「オフスクリーン描画 / VM」のような小見出しで示す。
 - テーマ・ウィンドウサイズ・表示データなどの詳しい条件は、画像の近くの折りたたみに短いラベルで記載し、句点を付けない。
 
