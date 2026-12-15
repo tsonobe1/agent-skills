@@ -1,0 +1,4 @@
+interface:
+  display_name: "UI・UX設計"
+  short_description: "画面の見た目と操作の流れを、初めて使う人の視点から設計・レビューする"
+  default_prompt: "$ui-ux-design を使って、この画面で迷いそうな箇所と改善案を示してください。"
