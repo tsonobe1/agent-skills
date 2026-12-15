@@ -57,6 +57,22 @@ class DistributionTests(unittest.TestCase):
             self.assertTrue((home / "skills/local-check/SKILL.md").exists())
             self.assertTrue((skill / "../../LICENSE").is_file())
 
+    def test_codex_rules_survive_resync_only_on_the_intended_skills(self):
+        leaf = self.vendor / "skills/principle-prove-it-works"
+        leaf.mkdir()
+        (leaf / "SKILL.md").write_text("# Prove It Works\n")
+        self.write_manifest()
+        for _ in range(2):
+            result = self.sync()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for host, home in self.homes.items():
+            for name in ("poteto-mode", "principle-prove-it-works", "tdd"):
+                text = (home / "skills" / name / "SKILL.md").read_text()
+                for target in ("poteto-mode", "principle-prove-it-works"):
+                    rule = self.root / "runtime-templates/codex" / (target + ".md")
+                    expected = int(host == "codex" and rule.stem == name)
+                    self.assertEqual(text.count(rule.read_text().strip()), expected, (host, name, rule))
+
     def test_worker_receives_the_runtime_contract(self):
         result = self.sync()
         self.assertEqual(result.returncode, 0, result.stderr)

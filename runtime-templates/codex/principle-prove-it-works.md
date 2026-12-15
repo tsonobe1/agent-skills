@@ -1,0 +1,1 @@
+For each user action, report how you triggered it, what you observed on screen, and whether you checked persistence after saving or reopening when relevant. Keep the evidence for each action separate. If you invoked Undo through a controller and saw the screen change, say so. Claim keyboard Undo or Redo only after exercising that specific input and observing its result.

@@ -77,6 +77,9 @@ def generate(source, host):
         if original.name == "SKILL.md" and relative.parts[0] == "skills":
             data = with_adapter(data.decode(), "../../runtime.md",
                                 relative.parts[1] == "poteto-mode").encode()
+            rule = ROOT / "runtime-templates" / host / (relative.parts[1] + ".md")
+            if rule.is_file():
+                data = data.rstrip() + b"\n\n## Additional instructions\n\n" + rule.read_bytes()
         elif relative.as_posix() == "skills/poteto-mode/worker.md":
             data = with_adapter(data.decode(), "../../runtime.md").encode()
         elif relative.parts[0] == "agents" and original.suffix == ".md":

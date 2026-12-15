@@ -1,0 +1,1 @@
+Track the agreed scope separately from priority. If the user asks which of five agreed items to do first, rank the five and keep all five in the plan. Change the scope only when the user changes it. At handoff, account for any unfinished items.
