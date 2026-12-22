@@ -17,6 +17,12 @@ pstackのリンク先は`.generated/pstack/<host>/skills/<name>`です。
 Codexがプラグインの名前空間を付ける場合は`$pstack:poteto-mode`、
 フラットな名前を表示する環境では`poteto-mode`を選びます。
 
+## Codexで指摘を次の作業に引き継ぐ
+
+[feedback-ledger の導入と更新](codex/feedback/README.md)は任意です。
+`./scripts/sync-live.sh --feedback` でCodex専用スキルと実行ファイルだけを配布します。
+判断の履歴、フックの有効化と信頼設定は各端末で管理します。
+
 ## pstackの管理
 
 公式`cursor/plugins/pstack`の0.15.49、commit

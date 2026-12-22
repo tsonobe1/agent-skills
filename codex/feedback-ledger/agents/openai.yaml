@@ -1,0 +1,4 @@
+interface:
+  display_name: "判断の引き継ぎ"
+  short_description: "設計、コード、性能、作業手順の指摘を記録して次回に活かす"
+  default_prompt: "Use $feedback-ledger to review feedback for this task."

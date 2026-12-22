@@ -150,10 +150,55 @@ def publish_link(path, source, previous):
             os.unlink(temporary)
 
 
+def sync_feedback(check):
+    """Copy hook code separately so a Git update cannot silently replace a trusted executable."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+    target = home / "hooks" / "feedback"
+    skill = ROOT / "codex" / "feedback-ledger"
+    link = home / "skills" / skill.name
+    if not (skill / "SKILL.md").is_file():
+        raise ValueError("Missing feedback-ledger skill")
+    check_target(link, skill, set())
+    state = target / ".agent-skills-files.json"
+    if target.parent.is_symlink() or target.is_symlink() or state.is_symlink():
+        raise ValueError("Refusing symlinked feedback destination")
+    previous = json.loads(state.read_text()) if state.exists() else {}
+    if not isinstance(previous, dict):
+        raise ValueError("Invalid feedback file manifest")
+    files = {}
+    hashes = {}
+    for name in ("feedback.py", "ledger.py", "verify_hooks.py"):
+        src = ROOT / "codex" / "feedback" / name
+        dst = target / name
+        if src.is_symlink() or dst.is_symlink():
+            raise ValueError("Refusing symlinked feedback file: " + name)
+        data = src.read_bytes()
+        hashes[name] = hashlib.sha256(data).hexdigest()
+        if dst.exists():
+            current = hashlib.sha256(dst.read_bytes()).hexdigest()
+            if current not in (hashes[name], previous.get(name)):
+                raise ValueError("Preserving local feedback file: " + str(dst))
+            if current == hashes[name]:
+                continue
+        files[dst] = data
+    if not check:
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for path, data in files.items():
+            write_atomic(path, data, 0o600)
+        write_atomic(state, (json.dumps(hashes, sort_keys=True) + "\n").encode(), 0o600)
+        publish_link(link, skill, set())
+    print(("Checked" if check else "Synced") + " Codex feedback: " +
+          str(len(files)) + " file changes. Review AGENTS.md and hooks.json separately.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Validate and show the plan without changing host links")
+    parser.add_argument("--feedback", action="store_true", help="Only install Codex feedback skill and runtime")
     arguments = parser.parse_args()
+    if arguments.feedback:
+        sync_feedback(arguments.check)
+        return
     source = verify_source()
     local = {path.parent.name: path.parent for path in (ROOT / "skills").glob("*/SKILL.md")}
     plans = []
