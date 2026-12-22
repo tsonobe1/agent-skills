@@ -2,3 +2,7 @@
 /.idea/
 /.generated/
 __pycache__/
+ledger.sqlite3*
+/codex/**/hooks.json
+/codex/**/config.toml
+/codex/**/*.before
