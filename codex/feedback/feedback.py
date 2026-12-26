@@ -10,7 +10,7 @@ import sys
 
 os.umask(0o077)
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from ledger import FAILURE, Ledger
+from ledger import FAILURE, Ledger, identifier, normalized, reference, relative_path
 
 CLI = "/usr/bin/python3 -I ~/.codex/hooks/feedback/feedback.py"
 RETRY = "[feedback-ledger:review]"
@@ -124,8 +124,23 @@ def project(cwd):
     return hashlib.sha256(os.fsencode(root)).hexdigest()
 
 
-def ranked(rows, prompt):
+def signal_matches(links, prompt):
+    literal = normalized(prompt[:4096])
+    priority = {}
+    for ref, aliases in (links or {}).items():
+        matches = [
+            (len(group), sum(map(len, group)))
+            for group in aliases["signals"]
+            if all(word in literal for word in group)
+        ]
+        if matches:
+            priority[ref] = max(matches)
+    return priority
+
+
+def ranked(rows, prompt, priority=None, *, automatic=False):
     topics = categories(prompt)
+    priority = priority or {}
 
     # Overlapping pairs keep a search like 「短文送信」 independent of word boundaries.
     def terms(text):
@@ -141,29 +156,85 @@ def ranked(rows, prompt):
         }
 
     words = terms(prompt[:4096])
+    if automatic:
+        words = {w for w in words if not re.fullmatch("[ぁ-ん]+", w)}
+
+    ascii_words = {w for w in words if w.isascii()}
+    pairs = words - ascii_words
+
+    def overlap(text):
+        # Short queries need no pair set per row. Bound scans for long pasted text.
+        if len(pairs) > 64:
+            return len(words & terms(text))
+        count = sum(pair in text for pair in pairs)
+        if ascii_words:
+            count += len(
+                ascii_words.intersection(re.findall(r"[a-z0-9]{2,}", text.lower()))
+            )
+        return count
 
     def score(r):
-        matches = len(words & terms(r["rule"] + " " + r["key"]))
-        tests = len(words & terms(r["check"]))
+        matches = overlap(r["rule"] + " " + r["key"])
+        tests = overlap(r["check"])
+        signal = priority.get(reference(r), (0, 0))
+        accepted = r["state"] == "accepted"
         return (
+            signal,
+            bool(signal[0] and accepted),
             2 * matches + tests + 2 * (r["area"] in topics),
-            r["state"] == "accepted",
+            accepted,
             not r["shared"],
         )
 
-    ordered = sorted(rows, key=score, reverse=True)
-    first = {}
-    for row in ordered:
-        if row["area"] in topics:
-            first.setdefault(row["area"], row)
-    return list(first.values()) + [r for r in ordered if first.get(r["area"]) is not r]
+    ordered = sorted(
+        ((score(row), row) for row in rows), key=lambda entry: entry[0], reverse=True
+    )
+    matched, first, rest = [], {}, []
+    for (signal, _, relevance, *_), row in ordered:
+        if signal[0]:
+            matched.append(row)
+        elif row["area"] in topics and row["area"] not in first:
+            first[row["area"]] = row
+        # Keep same-topic decisions together even when only one repeats the user's words.
+        elif not automatic or row["area"] in topics or relevance >= 3:
+            rest.append(row)
+    return matched + list(first.values()) + rest
 
 
-def context(rows, prompt):
+def search(rows, links, query, selector=None):
+    if selector:
+        field, validate = {
+            "--case": ("cases", identifier),
+            "--path": ("paths", relative_path),
+        }[selector]
+        value = validate(query)
+        return [r for r in rows if value in links.get(reference(r), {}).get(field, [])]
+    words = normalized(query).split()
+    priority = signal_matches(links, query)
+
+    def matches(row):
+        if reference(row) in priority:
+            return True
+        aliases = links.get(reference(row), {})
+        fields = [row["key"], row["area"], row["rule"], row["check"]]
+        for name in ("cases", "paths"):
+            fields.extend(aliases.get(name, []))
+        for group in aliases.get("signals", []):
+            fields.extend(group)
+        text = normalized(" ".join(fields))
+        return any(word in text for word in words)
+
+    return ranked([r for r in rows if matches(r)], query, priority)[:20]
+
+
+def context(rows, prompt, links=None, budget=1900):
     lines = []
-    remaining = 1900
+    hint = f"全{len(rows)}件中{{}}件。関連分は {CLI} search '操作名や症状' で確認。"
+    remaining = budget - len(hint.format(len(rows)))
+    if remaining < 0:
+        return ""
     minimum = len('["", "案件", "", "", "", "", 0, 0]')
-    for r in ranked(rows, prompt):
+    for r in ranked(rows, prompt, signal_matches(links, prompt), automatic=True):
         if remaining < minimum:
             break
         # Escaping can only lengthen a row. A shorter row may still fit.
@@ -186,10 +257,8 @@ def context(rows, prompt):
             continue
         lines.append(line)
         remaining -= len(line) + 1
-    if len(lines) < len(rows):
-        lines.append(
-            f"全{len(rows)}件中{len(lines)}件。関連分は {CLI} search '操作名や症状' で確認。"
-        )
+    if lines and len(lines) < len(rows):
+        lines.append(hint.format(len(lines)))
     return "\n".join(lines)
 
 
@@ -240,7 +309,7 @@ def event(db, e):
     if private:
         db.cancel_pending(scope, session, turn)
         return {}
-    if db.cancelled(scope, session, turn):
+    if not db.accept_input(scope, session, turn):
         return {}
     pending = db.pending(scope, session)
     topics = categories(prompt)
@@ -250,7 +319,8 @@ def event(db, e):
         prompt,
         re.IGNORECASE,
     )
-    if review or (topics and any(p["turn"] == turn for p in pending)):
+    question = prompt.rstrip().endswith(("?", "？"))
+    if review or (topics and not question and any(p["turn"] == turn for p in pending)):
         db.open_turn(
             scope,
             session,
@@ -260,9 +330,10 @@ def event(db, e):
             digest(prompt),
         )
         pending = db.pending(scope, session)
-    elif task and not prompt.rstrip().endswith(("?", "？")):
+    elif task and not question:
         db.watch(scope, session, turn)
-    for p in sorted(pending, key=lambda row: row["turn"] != turn)[:4]:
+    if pending:
+        p, *others = sorted(pending, key=lambda row: row["turn"] != turn)
         if p["turn"] == turn:
             notes.append("今回の指摘を終了前に確認。" + instructions(p))
         else:
@@ -270,14 +341,20 @@ def event(db, e):
                 f"この会話に未処理あり。元の指摘が確認できた場合だけ対応。turn={p['turn']} "
                 + instructions(p)
             )
-    data = context(db.rules(scope), prompt)
+        if others:
+            tokens = " ".join(row["token"] for row in others[:3])
+            notes.append(
+                f"他に未処理が{len(others)}件。番号 [{tokens}]。詳細は pending で確認。"
+                "元の指摘を確認できた場合だけ対応。"
+            )
+    header = (
+        "初案の参考候補。順にキー、範囲、分類、状態、判断、確認方法、記録回数、版。"
+        "trial は未決。初案に使った判断と確認範囲だけを feedback-ledger の note で分けて残す。表示は検証の証拠にならない。"
+    )
+    budget = 1900 - len("\n".join(notes)) - len(header) - 2
+    data = context(db.rules(scope), prompt, db.links(scope), budget)
     if data:
-        notes.extend(
-            [
-                "初案から反映。順にキー、範囲、分類、状態、判断、検証、記録回数、版。trial は未決。",
-                data,
-            ]
-        )
+        notes.extend([header, data])
     if len(notes) == 1:
         return {}
     return {
@@ -286,6 +363,23 @@ def event(db, e):
             "additionalContext": "\n".join(notes),
         }
     }
+
+
+def payload():
+    raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("入力は1 MiB以内にしてください")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("同じ項目が重複しています")
+        return obj
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique)
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
+        raise ValueError("入力のJSONを確認してください") from exc
 
 
 def main(args):
@@ -310,16 +404,23 @@ def main(args):
     session = os.getenv("CODEX_THREAD_ID") or None
     if args == ["list"]:
         result = db.rules(scope)
-    elif len(args) == 2 and args[0] == "search" and args[1].strip():
-        query = args[1].lower().split()
-        result = [
-            r
-            for r in ranked(db.rules(scope), args[1])
-            if any(
-                q in " ".join([r["key"], r["area"], r["rule"], r["check"]]).lower()
-                for q in query
-            )
-        ][:20]
+    elif len(args) >= 2 and args[0] == "links" and args[2:] in ([], ["--shared"]):
+        result = db.linked(scope, args[1], len(args) == 3)
+    elif args == ["link"]:
+        result = {"changed": db.link(payload(), scope, session)}
+    elif len(args) == 2 and args[0] == "note":
+        result = {"recorded": db.note(args[1], payload(), scope, session)}
+    elif len(args) == 2 and args[0] == "trace":
+        result = db.trace(args[1], scope)
+    elif len(args) == 3 and args[0] == "search" and args[1] in ("--case", "--path"):
+        result = search(db.rules(scope), db.links(scope), args[2], args[1])
+    elif (
+        len(args) == 2
+        and args[0] == "search"
+        and args[1].strip()
+        and args[1] not in ("--case", "--path")
+    ):
+        result = search(db.rules(scope), db.links(scope), args[1])
     elif args == ["pending"]:
         result = db.pending(scope, session)
     elif len(args) == 2 and args[0] == "track":
@@ -330,7 +431,9 @@ def main(args):
         result = {"recorded": db.record(args[1], json.load(sys.stdin), scope, session)}
     else:
         raise SystemExit(
-            "list | search TEXT | pending | save < items.json | track TOKEN < points.json | record TOKEN < items.json | hook"
+            "list | search TEXT | search --case ID | search --path PATH | links KEY [--shared] | link < links.json | "
+            "note TASK < notes.json | trace TASK | pending | save < items.json | "
+            "track TOKEN < points.json | record TOKEN < items.json | hook"
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

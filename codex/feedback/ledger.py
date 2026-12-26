@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 from collections import Counter
 
 FAILURE = r"失敗|不具合|再発|やらか|見落と|漏れ|ミス|壊れ|回帰|フリーズ|クラッシュ|fail|regression|crash|mistake"
@@ -76,6 +77,137 @@ def _key(item):
     if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,79}", key) or type(shared) is not bool:
         raise ValueError("key と shared を確認してください")
     return shared, key
+
+
+def normalized(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _value(text, limit=400):
+    _text(normalized(_text(text, limit)), limit)
+    return text
+
+
+def identifier(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", _value(value, 80)):
+        raise ValueError(
+            "作業名と操作名は英数字で始め、英数字と . _ - で指定してください"
+        )
+    return value
+
+
+def relative_path(value):
+    for part in normalized(_value(value)).split("/"):
+        if (
+            part in ("", ".", "..")
+            or part != part.strip()
+            or not re.fullmatch(r"[\w .+@()\-]+", part)
+        ):
+            raise ValueError("案件内のファイルを / 区切りの相対パスで指定してください")
+    return value
+
+
+def reference(row):
+    return row["shared"], row["key"], row["version"]
+
+
+def _entries(payload):
+    if not isinstance(payload, list) or not 1 <= len(payload) <= 512:
+        raise ValueError("1〜512件の配列を指定してください")
+    for item in payload:
+        if not isinstance(item, dict):
+            raise TypeError("各項目をオブジェクトで指定してください")
+        version = item.get("version")
+        if type(version) is not int or not 0 < version < 2**63:
+            raise ValueError("version は有効な版の整数で指定してください")
+        yield (*_key(item), version), item
+
+
+def _link(item):
+    if item.keys() - {"key", "shared", "version", "cases", "paths", "signals"}:
+        raise ValueError("link の項目を確認してください")
+
+    def array(values, validate):
+        if not isinstance(values, list) or len(values) > 32:
+            raise ValueError(
+                "関連する操作、ファイル、語句は各32件以内の配列で指定してください"
+            )
+        return sorted({validate(value) for value in values})
+
+    def group(words):
+        if not words or not isinstance(words, list) or len(words) > 8:
+            raise ValueError("一致条件は1〜8個の語句の配列で指定してください")
+        return tuple(array(words, lambda w: normalized(_value(w, 80)).strip()))
+
+    return {
+        "cases": array(item.get("cases", []), identifier),
+        "paths": array(item.get("paths", []), relative_path),
+        "signals": array(item.get("signals", []), group),
+    }
+
+
+_STAGES = {
+    "shown": set(),
+    "applied": {"check", "remaining"},
+    "procedure": {"check", "remaining"},
+    "test": {"name"},
+    "run": {"name", "revision", "status", "evidence", "remaining"},
+    "human": {"source", "evidence", "remaining"},
+}
+_EMPTY_CLAIMS = {
+    "正しい",
+    "候補は正しい",
+    "正解",
+    "済み",
+    "完了",
+    "問題なし",
+    "pass",
+    "passed",
+    "yes",
+    "done",
+    "success",
+    "unknown",
+    "null",
+    "true",
+    "false",
+}
+
+
+def _note(item, state):
+    stage = item.get("stage")
+    extras = item.keys() - {"key", "shared", "version", "case", "stage", "detail"}
+    if not isinstance(stage, str) or extras != _STAGES.get(stage):
+        raise ValueError("段階ごとの記録項目を確認してください")
+    if stage == "applied" and state != "accepted":
+        raise ValueError("採用済みの判断だけを反映済みとして記録できます")
+    if stage == "run" and item["status"] not in ("passed", "failed", "blocked"):
+        raise ValueError(
+            "実行結果は passed、failed、blocked のいずれかを指定してください"
+        )
+    if stage == "human" and item["source"] != "user":
+        raise ValueError("本人が明示した体験だけを source=user で記録してください")
+    identifier(item.get("case"))
+    if stage == "run":
+        identifier(item["revision"])
+        if normalized(item["revision"]) in {"head", "latest", "main"}:
+            raise ValueError("実行した時点の版を指定してください")
+    if "evidence" in extras:
+        relative_path(item["evidence"])
+    for field in (extras - {"source", "status"}) | {"detail"}:
+        value = normalized(_value(item.get(field))).strip(" .。!?,、")
+        if (
+            not _specific(value)
+            or not any(c.isalnum() for c in value)
+            or value in _EMPTY_CLAIMS
+            or (
+                field != "remaining"
+                and value in {"なし", "none", "n/a", "未実施", "未検証", "not run"}
+            )
+        ):
+            raise ValueError(f"{field} に具体的な内容を指定してください")
+    return json.dumps(
+        dict(item, shared=item.get("shared", False)), sort_keys=True, ensure_ascii=False
+    )
 
 
 def _by_id(actions):
@@ -222,6 +354,7 @@ class Ledger:
         self.db.executescript("""
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS cancelled_turns (digest BLOB PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS seen_turns (digest BLOB PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS turns (
                 id INTEGER PRIMARY KEY, token TEXT UNIQUE, created REAL,
                 scope TEXT, session TEXT, turn TEXT, done INTEGER DEFAULT 0,
@@ -326,31 +459,58 @@ class Ledger:
     def cancelled(self, scope, session, turn):
         return bool(
             self.db.execute(
-                "SELECT 1 FROM cancelled_turns WHERE digest=?",
-                (self._turn_digest(scope, session, turn),),
+                "SELECT 1 FROM cancelled_turns WHERE digest IN (?,?)",
+                (
+                    self._turn_digest(scope, session, turn),
+                    self._turn_digest(None, session, turn),
+                ),
             ).fetchone()
         )
 
     def cancel_pending(self, scope, session, turn):
-        identity = (scope, session, turn)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.cancelled(None, session, turn):
+                return
             self.db.execute(
-                "DELETE FROM watched_tasks WHERE scope=? AND session=? AND turn=?",
-                identity,
+                "DELETE FROM watched_tasks WHERE session=? AND turn=?", (session, turn)
             )
-            row = self.db.execute(
-                "SELECT id FROM turns WHERE scope=? AND session=? AND turn=? AND done=0",
-                identity,
-            ).fetchone()
-            self.db.execute(
+            pending = self.db.execute(
+                "SELECT id FROM turns WHERE session=? AND turn=? AND done=0",
+                (session, turn),
+            ).fetchall()
+            self.db.executemany(
                 "INSERT OR IGNORE INTO cancelled_turns VALUES(?)",
-                (self._turn_digest(*identity),),
+                [
+                    (self._turn_digest(scope, session, turn),),
+                    (self._turn_digest(None, session, turn),),
+                    (self._turn_digest(None, session, None),),
+                ],
             )
-            if row:
-                self.db.execute("DELETE FROM deliveries WHERE turn_id=?", (row[0],))
-                self.db.execute("DELETE FROM reviews WHERE turn_id=?", (row[0],))
-                self.db.execute("DELETE FROM expected_areas WHERE turn_id=?", (row[0],))
-                self.db.execute("DELETE FROM turns WHERE id=?", (row[0],))
+            for (tid,) in pending:
+                self.db.execute("DELETE FROM deliveries WHERE turn_id=?", (tid,))
+                self.db.execute("DELETE FROM reviews WHERE turn_id=?", (tid,))
+                self.db.execute("DELETE FROM expected_areas WHERE turn_id=?", (tid,))
+                self.db.execute("DELETE FROM turns WHERE id=?", (tid,))
+
+    def accept_input(self, scope, session, turn):
+        # A replay from another directory must not re-enable writes for a CLI
+        # that only receives the session ID. Remember no prompt or directory.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.cancelled(scope, session, turn):
+                return False
+            fresh = self.db.execute(
+                "INSERT OR IGNORE INTO seen_turns VALUES(?)",
+                (self._turn_digest(None, session, turn),),
+            ).rowcount
+            if fresh:
+                self.db.execute(
+                    "DELETE FROM cancelled_turns WHERE digest=?",
+                    (self._turn_digest(None, session, None),),
+                )
+                return True
+            return not self.cancelled(None, session, None)
 
     def watch(self, scope, session, turn):
         with self.db:
@@ -381,7 +541,6 @@ class Ledger:
         ]
 
     def _turn(self, token, scope, session):
-        self.db.execute("BEGIN IMMEDIATE")
         row = self.db.execute(
             """SELECT id,done,receipt,points FROM turns
             LEFT JOIN reviews ON reviews.turn_id=turns.id
@@ -394,6 +553,7 @@ class Ledger:
 
     def track(self, token, bindings, scope, session):
         with self.db:
+            self._begin_write(scope, session)
             turn = self._turn(token, scope, session)
             if turn["done"]:
                 raise ValueError("処理済みの番号です")
@@ -417,7 +577,7 @@ class Ledger:
             self._put(turn["id"], points)
             return points
 
-    def _existing(self, scope, ref, version):
+    def _current(self, scope, ref, version):
         row = self.db.execute(
             """SELECT shared,key,area,state,rule,"check",turn_id FROM revisions r
             JOIN turns t ON t.id=r.turn_id WHERE shared=? AND key=? AND (shared=1 OR scope=?)
@@ -426,7 +586,132 @@ class Ledger:
         ).fetchone()
         if not row or version != row["turn_id"] or row["state"] == "withdrawn":
             raise ValueError("同じ範囲の有効な最新のキーと版を確認してください")
-        return _areas(row[:6], existing=True)
+        return row
+
+    def _existing(self, scope, ref, version):
+        return _areas(self._current(scope, ref, version)[:6], existing=True)
+
+    def _has_table(self, name):
+        return self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+
+    def links(self, scope):
+        if not self._has_table("decision_links"):
+            return {}
+        return {
+            reference(r): json.loads(r["aliases"])
+            for r in self.db.execute(
+                "SELECT * FROM decision_links WHERE scope=?", (scope,)
+            )
+        }
+
+    def linked(self, scope, key, shared):
+        ref = _key({"key": key, "shared": shared})
+        with self.db:
+            self.db.execute("BEGIN")
+            links = self.links(scope)
+            return [
+                dict(key=key, shared=shared, version=v, **links[(shared, key, v)])
+                for flag, name, v in map(reference, self.rules(scope))
+                if (flag, name) == ref and (flag, name, v) in links
+            ]
+
+    def _begin_write(self, scope, session):
+        self.db.execute("BEGIN IMMEDIATE")
+        turn = os.getenv("CODEX_TURN_ID")
+        if session and (
+            self.cancelled(scope, session, None)
+            or turn
+            and self.cancelled(scope, session, turn)
+        ):
+            raise ValueError("このターンでは記録しません")
+
+    def link(self, payload, scope, session):
+        with self.db:
+            self._begin_write(scope, session)
+            self.db.execute("""CREATE TABLE IF NOT EXISTS decision_links (
+                scope TEXT, shared INTEGER, key TEXT, version INTEGER, aliases TEXT,
+                PRIMARY KEY(scope,shared,key))""")
+            seen = set()
+            changed = 0
+            for (shared, key, version), item in _entries(payload):
+                if (shared, key) in seen:
+                    raise ValueError("同じ範囲でキーが重複しています")
+                seen.add((shared, key))
+                self._current(scope, (shared, key), version)
+                aliases = _link(item)
+                if any(aliases.values()):
+                    changed += self.db.execute(
+                        """INSERT INTO decision_links VALUES(?,?,?,?,?)
+                        ON CONFLICT(scope,shared,key) DO UPDATE SET
+                            version=excluded.version, aliases=excluded.aliases
+                        WHERE version!=excluded.version OR aliases!=excluded.aliases""",
+                        (
+                            scope,
+                            shared,
+                            key,
+                            version,
+                            json.dumps(aliases, ensure_ascii=False),
+                        ),
+                    ).rowcount
+                else:
+                    changed += self.db.execute(
+                        "DELETE FROM decision_links WHERE scope=? AND shared=? AND key=?",
+                        (scope, shared, key),
+                    ).rowcount
+            return changed
+
+    def note(self, task, payload, scope, session):
+        identifier(task)
+        with self.db:
+            self._begin_write(scope, session)
+            self.db.execute("""CREATE TABLE IF NOT EXISTS work_notes (
+                scope TEXT, task TEXT, body TEXT, UNIQUE(scope,task,body))""")
+            links = self.links(scope)
+            attempts = {
+                (n["name"], n["evidence"]): (n["revision"], n["status"])
+                for n in self._notes(task, scope)
+                if n["stage"] == "run"
+            }
+            recorded = 0
+            for ref, item in _entries(payload):
+                row = self._current(scope, ref[:2], ref[2])
+                cases = links.get(ref, {}).get("cases")
+                if cases and item.get("case") not in cases:
+                    raise ValueError("判断に関連付けた操作名を指定してください")
+                body = _note(item, row["state"])
+                if item["stage"] == "run":
+                    attempt = (item["name"], item["evidence"])
+                    result = (item["revision"], item["status"])
+                    if attempts.setdefault(attempt, result) != result:
+                        raise ValueError(
+                            "同じ検査の別の試行には別の参照先を指定してください"
+                        )
+                recorded += self.db.execute(
+                    "INSERT OR IGNORE INTO work_notes VALUES(?,?,?)",
+                    (scope, task, body),
+                ).rowcount
+            return recorded
+
+    def _notes(self, task, scope):
+        return [
+            json.loads(r[0])
+            for r in self.db.execute(
+                "SELECT body FROM work_notes WHERE scope=? AND task=? ORDER BY rowid",
+                (scope, task),
+            )
+        ]
+
+    def trace(self, task, scope):
+        identifier(task)
+        if not self._has_table("work_notes"):
+            return []
+        notes = self._notes(task, scope)
+        current = {reference(r) for r in self.rules(scope)}
+        return [
+            dict(n, current=reference(n) in current, origin="operator") for n in notes
+        ]
 
     def _insert(self, tid, rows):
         self.db.executemany(
@@ -441,6 +726,7 @@ class Ledger:
         for row in rows:
             _areas(row)
         with self.db:
+            self._begin_write(scope, session)
             tid = self.db.execute(
                 "INSERT INTO turns(token,created,scope,session,turn,done) VALUES(?,?,?,?,?,1)",
                 (
@@ -462,6 +748,7 @@ class Ledger:
             actions = payload.pop("points", [])
         rows, skipped = batch(payload)
         with self.db:
+            self._begin_write(scope, session)
             turn = self._turn(token, scope, session)
             if turn["done"]:
                 if turn["receipt"] == receipt:
