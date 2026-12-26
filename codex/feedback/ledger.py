@@ -334,19 +334,18 @@ class Ledger:
     def cancel_pending(self, scope, session, turn):
         identity = (scope, session, turn)
         with self.db:
-            watched = self.db.execute(
+            self.db.execute(
                 "DELETE FROM watched_tasks WHERE scope=? AND session=? AND turn=?",
                 identity,
-            ).rowcount
+            )
             row = self.db.execute(
                 "SELECT id FROM turns WHERE scope=? AND session=? AND turn=? AND done=0",
                 identity,
             ).fetchone()
-            if row or watched:
-                self.db.execute(
-                    "INSERT OR IGNORE INTO cancelled_turns VALUES(?)",
-                    (self._turn_digest(*identity),),
-                )
+            self.db.execute(
+                "INSERT OR IGNORE INTO cancelled_turns VALUES(?)",
+                (self._turn_digest(*identity),),
+            )
             if row:
                 self.db.execute("DELETE FROM deliveries WHERE turn_id=?", (row[0],))
                 self.db.execute("DELETE FROM reviews WHERE turn_id=?", (row[0],))

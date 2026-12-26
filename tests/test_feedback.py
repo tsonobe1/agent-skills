@@ -282,6 +282,17 @@ class Feedback(unittest.TestCase):
         self.prompt("記録しないで。直して")
         self.assertFalse(self.stop(last_assistant_message="テストが失敗した。"))
 
+    def test_initial_optout_covers_later_messages_only_in_that_turn(self):
+        self.assertFalse(self.prompt("このターンは記録しないで"))
+        follow_up = "今後は返信欄を画面の下端に固定して"
+        self.assertFalse(self.prompt(follow_up, message_id="later"))
+        self.assertFalse(self.stop(last_assistant_message="テストが失敗した。"))
+        self.assertFalse(self.cli("pending"))
+        self.assertNotIn(b"later", (self.root / "ledger.sqlite3").read_bytes())
+        self.prompt(follow_up, turn_id="next")
+        (next_turn,) = self.cli("pending")
+        self.assertEqual(next_turn["turn"], "next")
+
     def test_optout_cancels_only_the_current_pending_review(self):
         self.prompt("今後はUIと性能を確認して", turn_id="other")
         self.prompt("今後はUIと性能を確認して")
