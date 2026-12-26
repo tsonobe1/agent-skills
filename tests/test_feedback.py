@@ -806,6 +806,7 @@ class Feedback(unittest.TestCase):
             "link",
             data=[{"key": "new-00", "version": version, "signals": [["missing"]]}],
         )
+        self.assertNotIn('"reply"', self.prompt("first?"))
         before = (self.root / "ledger.sqlite3").read_bytes()
         for prompt in ("first?", "divider more?", "missing?"):
             self.assertNotIn('"reply"', self.prompt(prompt))
@@ -1044,6 +1045,89 @@ class Feedback(unittest.TestCase):
         self.assertNotIn(
             b"password=hidden", (self.root / "ledger.sqlite3").read_bytes()
         )
+
+    def test_cross_project_refusal_and_next_turn_with_and_without_turn_id(self):
+        ref, link = self.linked(shared=True)
+        note = dict(ref, case="panel", stage="shown", detail="初回描画の候補を確認")
+        self.prompt("今後は区切りを直して")
+        self.prompt("今後は余白を直して", cwd=str(self.b))
+        self.assertFalse(self.prompt("読み取り専用。記録しないで。"))
+        for project in (self.a, self.b):
+            self.assertFalse(self.cli("pending", cwd=project))
+            self.assertFalse(self.prompt("今後は同じ位置を保って", cwd=str(project)))
+            for turn in ("", "1"):
+                with patch.dict(os.environ, CODEX_TURN_ID=turn):
+                    self.cli("link", data=[link], cwd=project, fail=True)
+                    self.cli("note", "job", data=[note], cwd=project, fail=True)
+                    self.cli("save", data=[self.item], cwd=project, fail=True)
+            self.assertFalse(self.cli("trace", "job", cwd=project))
+        self.cli("note", "other", data=[note], cwd=self.b, session="s2")
+        self.prompt("別の操作を調べて", turn_id="2", cwd=str(self.b))
+        for project in (self.a, self.b):
+            with patch.dict(os.environ, CODEX_TURN_ID="1"):
+                self.cli("note", "old", data=[note], cwd=project, fail=True)
+            self.cli("note", "new", data=[note], cwd=project)
+            with patch.dict(os.environ, CODEX_TURN_ID="2"):
+                self.cli("note", "active", data=[note], cwd=project)
+
+    def test_cross_project_replay_cannot_release_or_restore_a_refusal(self):
+        self.linked(shared=True)
+        for label, text in [("old", "前置き"), ("prior", "表示は？")]:
+            self.prompt(text, turn_id=label)
+        self.prompt("読み取り専用で", turn_id="private")
+        for label, text in [("old", "前置き"), ("prior", "表示は？")]:
+            self.prompt(text, turn_id=label, cwd=str(self.b))
+            with patch.dict(os.environ, CODEX_TURN_ID=""):
+                self.cli("save", data=[self.item], fail=True)
+        self.prompt("調べて", turn_id="new")
+        self.prompt("読み取り専用で", turn_id="private", cwd=str(self.b))
+        self.cli("save", data=[self.item], cwd=self.b)
+
+    def test_turn_replay_guard_stores_only_a_digest_for_a_question(self):
+        text = "isolated-question-only"
+        self.prompt(text + "?", turn_id="private-question-id")
+        self.prompt(text + "?", turn_id="private-question-id", cwd=str(self.b))
+        path = self.root / "ledger.sqlite3"
+        with sqlite3.connect(path) as db:
+            self.assertEqual(
+                db.execute("SELECT length(digest) FROM seen_turns").fetchall(), [(32,)]
+            )
+            for table in (
+                "turns",
+                "deliveries",
+                "watched_tasks",
+                "revisions",
+                "reviews",
+            ):
+                self.assertFalse(db.execute("SELECT 1 FROM " + table).fetchone())
+        self.assertNotIn(text.encode(), path.read_bytes())
+        self.assertNotIn(b"private-question-id", path.read_bytes())
+
+    def test_same_execution_cannot_have_two_results(self):
+        ref, _ = self.linked()
+        run = dict(
+            ref,
+            case="panel",
+            stage="run",
+            detail="初回表示を検査",
+            name="checkPanel",
+            revision="rev-1",
+            evidence="logs/exec-1",
+            status="failed",
+            remaining="間隔が足りない",
+        )
+        other = dict(run, status="passed")
+        self.cli("note", "job", data=[run, other], fail=True)
+        self.assertFalse(self.cli("trace", "job"))
+        self.cli("note", "job", data=[run])
+        for alternative in (other, dict(run, revision="rev-2")):
+            self.cli("note", "job", data=[alternative], fail=True)
+        retry = dict(other, evidence="logs/exec-2")
+        self.assertEqual(self.cli("note", "job", data=[run, retry]), {"recorded": 1})
+        self.assertEqual(
+            [n["status"] for n in self.cli("trace", "job")], ["failed", "passed"]
+        )
+        self.cli("note", "other-job", data=[other])
 
     def test_privacy_overrides_links_and_notes_for_this_turn(self):
         ref, _ = self.linked()

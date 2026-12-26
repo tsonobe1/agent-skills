@@ -309,9 +309,8 @@ def event(db, e):
     if private:
         db.cancel_pending(scope, session, turn)
         return {}
-    if db.cancelled(scope, session, turn):
+    if not db.accept_input(scope, session, turn):
         return {}
-    db.resume(scope, session)
     pending = db.pending(scope, session)
     topics = categories(prompt)
     review = should_review(prompt, topics)

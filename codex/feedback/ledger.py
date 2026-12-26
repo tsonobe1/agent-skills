@@ -354,6 +354,7 @@ class Ledger:
         self.db.executescript("""
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS cancelled_turns (digest BLOB PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS seen_turns (digest BLOB PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS turns (
                 id INTEGER PRIMARY KEY, token TEXT UNIQUE, created REAL,
                 scope TEXT, session TEXT, turn TEXT, done INTEGER DEFAULT 0,
@@ -458,43 +459,58 @@ class Ledger:
     def cancelled(self, scope, session, turn):
         return bool(
             self.db.execute(
-                "SELECT 1 FROM cancelled_turns WHERE digest=?",
-                (self._turn_digest(scope, session, turn),),
+                "SELECT 1 FROM cancelled_turns WHERE digest IN (?,?)",
+                (
+                    self._turn_digest(scope, session, turn),
+                    self._turn_digest(None, session, turn),
+                ),
             ).fetchone()
         )
 
     def cancel_pending(self, scope, session, turn):
-        identity = (scope, session, turn)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.cancelled(None, session, turn):
+                return
             self.db.execute(
-                "DELETE FROM watched_tasks WHERE scope=? AND session=? AND turn=?",
-                identity,
+                "DELETE FROM watched_tasks WHERE session=? AND turn=?", (session, turn)
             )
-            row = self.db.execute(
-                "SELECT id FROM turns WHERE scope=? AND session=? AND turn=? AND done=0",
-                identity,
-            ).fetchone()
+            pending = self.db.execute(
+                "SELECT id FROM turns WHERE session=? AND turn=? AND done=0",
+                (session, turn),
+            ).fetchall()
             self.db.executemany(
                 "INSERT OR IGNORE INTO cancelled_turns VALUES(?)",
                 [
-                    (self._turn_digest(*identity),),
-                    (self._turn_digest(scope, session, None),),
+                    (self._turn_digest(scope, session, turn),),
+                    (self._turn_digest(None, session, turn),),
+                    (self._turn_digest(None, session, None),),
                 ],
             )
-            if row:
-                self.db.execute("DELETE FROM deliveries WHERE turn_id=?", (row[0],))
-                self.db.execute("DELETE FROM reviews WHERE turn_id=?", (row[0],))
-                self.db.execute("DELETE FROM expected_areas WHERE turn_id=?", (row[0],))
-                self.db.execute("DELETE FROM turns WHERE id=?", (row[0],))
+            for (tid,) in pending:
+                self.db.execute("DELETE FROM deliveries WHERE turn_id=?", (tid,))
+                self.db.execute("DELETE FROM reviews WHERE turn_id=?", (tid,))
+                self.db.execute("DELETE FROM expected_areas WHERE turn_id=?", (tid,))
+                self.db.execute("DELETE FROM turns WHERE id=?", (tid,))
 
-    def resume(self, scope, session):
-        # The CLI may receive the session ID without the turn ID.
-        if self.cancelled(scope, session, None):
-            with self.db:
+    def accept_input(self, scope, session, turn):
+        # A replay from another directory must not re-enable writes for a CLI
+        # that only receives the session ID. Remember no prompt or directory.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.cancelled(scope, session, turn):
+                return False
+            fresh = self.db.execute(
+                "INSERT OR IGNORE INTO seen_turns VALUES(?)",
+                (self._turn_digest(None, session, turn),),
+            ).rowcount
+            if fresh:
                 self.db.execute(
                     "DELETE FROM cancelled_turns WHERE digest=?",
-                    (self._turn_digest(scope, session, None),),
+                    (self._turn_digest(None, session, None),),
                 )
+                return True
+            return not self.cancelled(None, session, None)
 
     def watch(self, scope, session, turn):
         with self.db:
@@ -653,29 +669,45 @@ class Ledger:
             self.db.execute("""CREATE TABLE IF NOT EXISTS work_notes (
                 scope TEXT, task TEXT, body TEXT, UNIQUE(scope,task,body))""")
             links = self.links(scope)
+            attempts = {
+                (n["name"], n["evidence"]): (n["revision"], n["status"])
+                for n in self._notes(task, scope)
+                if n["stage"] == "run"
+            }
             recorded = 0
             for ref, item in _entries(payload):
                 row = self._current(scope, ref[:2], ref[2])
                 cases = links.get(ref, {}).get("cases")
                 if cases and item.get("case") not in cases:
                     raise ValueError("判断に関連付けた操作名を指定してください")
+                body = _note(item, row["state"])
+                if item["stage"] == "run":
+                    attempt = (item["name"], item["evidence"])
+                    result = (item["revision"], item["status"])
+                    if attempts.setdefault(attempt, result) != result:
+                        raise ValueError(
+                            "同じ検査の別の試行には別の参照先を指定してください"
+                        )
                 recorded += self.db.execute(
                     "INSERT OR IGNORE INTO work_notes VALUES(?,?,?)",
-                    (scope, task, _note(item, row["state"])),
+                    (scope, task, body),
                 ).rowcount
             return recorded
 
-    def trace(self, task, scope):
-        identifier(task)
-        if not self._has_table("work_notes"):
-            return []
-        notes = [
+    def _notes(self, task, scope):
+        return [
             json.loads(r[0])
             for r in self.db.execute(
                 "SELECT body FROM work_notes WHERE scope=? AND task=? ORDER BY rowid",
                 (scope, task),
             )
         ]
+
+    def trace(self, task, scope):
+        identifier(task)
+        if not self._has_table("work_notes"):
+            return []
+        notes = self._notes(task, scope)
         current = {reference(r) for r in self.rules(scope)}
         return [
             dict(n, current=reference(n) in current, origin="operator") for n in notes
