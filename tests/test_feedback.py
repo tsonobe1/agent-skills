@@ -455,13 +455,49 @@ class Feedback(unittest.TestCase):
         self.assertFalse(self.stop(last_assistant_message=msg))
 
     def test_private_removes_points_and_bindings(self):
-        self.prompt("返信欄を直して。ボタンも直して")
+        original = "返信欄を直して。ボタンも直して"
+        self.prompt(original, message_id="first")
         token = self.cli("pending")[0]["token"]
         self.cli("track", token, data=[{"id": 1, "area": "ui", "key": "private-badge"}])
         self.prompt("記録しないで")
         self.assertFalse(self.cli("pending"))
         self.assertFalse(self.stop(last_assistant_message="ボタンが失敗した。"))
+        self.assertFalse(self.prompt(original, message_id="first"))
+        self.prompt("続けて")
+        self.assertFalse(self.stop(last_assistant_message="ボタンが失敗した。"))
+        self.assertFalse(self.cli("pending"))
+        with sqlite3.connect(self.root / "ledger.sqlite3") as db:
+            for table in (
+                "turns",
+                "reviews",
+                "deliveries",
+                "expected_areas",
+                "watched_tasks",
+            ):
+                self.assertFalse(db.execute("SELECT 1 FROM " + table).fetchone())
         self.assertNotIn(b"private-badge", (self.root / "ledger.sqlite3").read_bytes())
+        self.prompt(original, turn_id="next", message_id="first")
+        (new,) = self.cli("pending")
+        self.assertEqual(new["turn"], "next")
+        self.assertEqual(len(new["points"]), 2)
+
+    def test_private_removes_superseded_pages_of_long_pending_lists(self):
+        self.prompt("今後はボタンの位置を固定して。" * 120)
+        token = self.cli("pending")[0]["token"]
+        marker = "local-uncommitted-binding-"
+        self.cli(
+            "track",
+            token,
+            data=[
+                {"id": i, "area": "ui", "key": f"{marker}{i}"} for i in range(1, 121)
+            ],
+        )
+        path = self.root / "ledger.sqlite3"
+        self.assertIn(marker.encode(), path.read_bytes())
+        self.prompt("画面の位置も直して。" * 50)
+        self.prompt("ここまでの指摘を記録しないで。")
+        self.assertFalse(self.cli("pending"))
+        self.assertEqual(path.read_bytes().count(marker.encode()), 0)
 
     def test_failed_save_leaves_no_orphan_review(self):
         self.cli(

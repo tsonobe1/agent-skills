@@ -220,6 +220,8 @@ class Ledger:
         self.db = sqlite3.connect(path, timeout=3)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
+            PRAGMA secure_delete=ON;
+            CREATE TABLE IF NOT EXISTS cancelled_turns (digest BLOB PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS turns (
                 id INTEGER PRIMARY KEY, token TEXT UNIQUE, created REAL,
                 scope TEXT, session TEXT, turn TEXT, done INTEGER DEFAULT 0,
@@ -257,6 +259,8 @@ class Ledger:
         identity = (_text(scope, 4096), _text(session), _text(turn))
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if self.cancelled(*identity):
+                return
             if report:
                 watched = self.db.execute(
                     "DELETE FROM watched_tasks WHERE scope=? AND session=? AND turn=?",
@@ -315,19 +319,35 @@ class Ledger:
             self._put(tid, points)
             return token
 
+    @staticmethod
+    def _turn_digest(scope, session, turn):
+        return hashlib.sha256(json.dumps([scope, session, turn]).encode()).digest()
+
+    def cancelled(self, scope, session, turn):
+        return bool(
+            self.db.execute(
+                "SELECT 1 FROM cancelled_turns WHERE digest=?",
+                (self._turn_digest(scope, session, turn),),
+            ).fetchone()
+        )
+
     def cancel_pending(self, scope, session, turn):
         identity = (scope, session, turn)
         with self.db:
-            self.db.execute(
+            watched = self.db.execute(
                 "DELETE FROM watched_tasks WHERE scope=? AND session=? AND turn=?",
                 identity,
-            )
+            ).rowcount
             row = self.db.execute(
                 "SELECT id FROM turns WHERE scope=? AND session=? AND turn=? AND done=0",
                 identity,
             ).fetchone()
+            if row or watched:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO cancelled_turns VALUES(?)",
+                    (self._turn_digest(*identity),),
+                )
             if row:
-                self.db.execute("PRAGMA secure_delete=ON")
                 self.db.execute("DELETE FROM deliveries WHERE turn_id=?", (row[0],))
                 self.db.execute("DELETE FROM reviews WHERE turn_id=?", (row[0],))
                 self.db.execute("DELETE FROM expected_areas WHERE turn_id=?", (row[0],))
@@ -335,6 +355,9 @@ class Ledger:
 
     def watch(self, scope, session, turn):
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.cancelled(scope, session, turn):
+                return
             self.db.execute(
                 "INSERT OR REPLACE INTO watched_tasks VALUES(?,?,?)",
                 (scope, session, turn),
