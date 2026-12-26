@@ -679,6 +679,384 @@ class Feedback(unittest.TestCase):
         self.cli("save", data=[self.item], fail=True)
         self.assertFalse(target.exists())
 
+    def linked(self, *, shared=False, state="accepted"):
+        self.cli("save", data=[dict(self.item, shared=shared, state=state)])
+        row = self.cli("search", "reply")[0]
+        ref = {"key": "reply", "shared": shared, "version": row["version"]}
+        link = dict(
+            ref,
+            cases=["panel"],
+            paths=["src/Pane.swift"],
+            signals=[["first", "missing"], ["divider.*"]],
+        )
+        self.assertEqual(self.cli("link", data=[link]), {"changed": 1})
+        return ref, link
+
+    def test_full_question_and_hook_use_the_same_literal_groups(self):
+        _ref, link = self.linked()
+        signals = [["初回", "見えな"], ["ＦＩＲＳＴ", "Missing"], ["区切り.*"]]
+        self.cli("link", data=[dict(link, signals=signals)])
+        for query in ("初回にだけ見えない", "first:missing?", "区切り.*を操作"):
+            self.assertIn('"reply"', self.prompt(query + "？"))
+            self.assertEqual(self.cli("search", query)[0]["key"], "reply")
+        self.assertFalse(self.cli("search", "区切り線を操作"))
+        self.assertFalse(self.cli("search", "初回は見える"))
+        self.assertNotIn('"reply"', self.prompt("初回の支払いが済んだ？"))
+        self.assertFalse(self.cli("pending"))
+
+    def test_review_links_before_replacing_uses_only_live_local_aliases(self):
+        _ref, link = self.linked(shared=True)
+        self.assertEqual(
+            self.cli("links", "reply", "--shared"),
+            [dict(link, signals=[["divider.*"], ["first", "missing"]])],
+        )
+        self.assertFalse(self.cli("links", "reply"))
+        self.assertFalse(self.cli("links", "reply", "--shared", cwd=self.b))
+        self.cli("save", data=[dict(self.item, shared=True, rule="右端に戻す")])
+        self.assertFalse(self.cli("links", "reply", "--shared"))
+
+    def test_evidence_is_a_local_reference_and_runs_have_a_specific_revision(self):
+        ref, _ = self.linked()
+        run = dict(
+            ref,
+            case="panel",
+            stage="run",
+            detail="初回の区切りを検査",
+            name="checkPanel",
+            revision="rev-1",
+            evidence="runs/first.log",
+            status="passed",
+            remaining="別端末の確認",
+        )
+        for change in (
+            {"evidence": "/private/path"},
+            {"evidence": "logs/../secret"},
+            {"evidence": "https://example.invalid/record"},
+            {"revision": "HEAD"},
+            {"revision": "latest"},
+            {"detail": "候補は正しい"},
+            {"evidence": "✓✓"},
+        ):
+            self.cli("note", "job", data=[run, dict(run, **change)], fail=True)
+        self.assertFalse(self.cli("trace", "job"))
+        self.assertEqual(self.cli("note", "job", data=[run]), {"recorded": 1})
+        self.assertEqual([n["stage"] for n in self.cli("trace", "job")], ["run"])
+
+    def test_independent_procedure_is_neither_a_test_nor_a_run(self):
+        ref, _ = self.linked()
+        procedure = dict(
+            ref,
+            case="panel",
+            stage="procedure",
+            detail="初回起動時の確認手順",
+            check="最初の操作だけで見えること",
+            remaining="実機の確認が必要",
+        )
+        self.cli("note", "job", data=[procedure])
+        self.assertEqual(
+            self.cli("trace", "job"), [dict(procedure, current=True, origin="operator")]
+        )
+        self.cli("note", "job", data=[dict(procedure, status="passed")], fail=True)
+
+    def test_read_only_wins_even_without_a_turn_environment_variable(self):
+        self.linked()
+        self.prompt("保存しないで。first missing を調べて")
+        self.cli("save", data=[dict(self.item, key="spurious")], fail=True)
+        self.assertFalse(self.cli("search", "spurious"))
+        self.prompt("別の操作を調べて", turn_id="2")
+        self.cli("save", data=[dict(self.item, key="another")])
+        self.assertTrue(self.cli("search", "another"))
+
+    def test_link_replace_remove_and_scope_even_when_shared(self):
+        ref, link = self.linked(shared=True)
+        (row,) = self.cli("list")
+        self.assertEqual(self.cli("link", data=[link]), {"changed": 0})
+        for query in (
+            ("--case", "panel"),
+            ("--path", "src/Pane.swift"),
+            ("ＦＩＲＳＴ",),
+            ("divider.*",),
+            ("panel",),
+            ("Pane.swift",),
+        ):
+            self.assertEqual(self.cli("search", *query), [row])
+            self.assertFalse(self.cli("search", *query, cwd=self.b))
+        self.assertEqual(self.cli("list", cwd=self.b), [row])
+        self.assertFalse(self.cli("search", "--path", "Pane.swift"))
+        self.assertFalse(self.cli("search", "--case", "pan"))
+        self.cli("link", data=[dict(ref, cases=["resized"])])
+        self.assertFalse(self.cli("search", "panel"))
+        self.assertFalse(self.cli("search", "missing"))
+        self.assertEqual(self.cli("search", "--case", "resized"), [row])
+        self.assertEqual(self.cli("link", data=[ref]), {"changed": 1})
+        self.assertFalse(self.cli("search", "resized"))
+        self.assertEqual(self.cli("list"), [row])
+
+    def test_signal_groups_are_normalized_literal_and_specific(self):
+        self.linked()
+        self.cli(
+            "save",
+            data=[
+                dict(self.item, key=f"new-{i:02}", rule="表示の幅を保つ。" * 5)
+                for i in range(40)
+            ],
+        )
+        version = self.cli("list")[0]["version"]
+        self.cli(
+            "link",
+            data=[{"key": "new-00", "version": version, "signals": [["missing"]]}],
+        )
+        before = (self.root / "ledger.sqlite3").read_bytes()
+        for prompt in ("first?", "divider more?", "missing?"):
+            self.assertNotIn('"reply"', self.prompt(prompt))
+        for prompt in ("ＭＩＳＳＩＮＧ with FIRST?", "DIVIDER.*?"):
+            text = self.prompt(prompt)
+            self.assertIn('"reply"', text)
+            self.assertLessEqual(len(text), 1900)
+            if "FIRST" in prompt:
+                self.assertLess(text.index('"reply"'), text.index('"new-00"'))
+        self.assertFalse(self.cli("pending"))
+        self.assertFalse(self.cli("trace", "task-1"))
+        self.assertEqual(before, (self.root / "ledger.sqlite3").read_bytes())
+
+    def test_overlapping_pairs_and_whole_ascii_tokens_in_short_and_long_prompts(self):
+        self.cli(
+            "save",
+            data=[
+                dict(self.item, key="a", rule="返答欄入力 REPLYING REPLYING"),
+                dict(self.item, key="b", rule="返信欄 reply"),
+                dict(self.item, key="c", rule="返信欄入力 replying"),
+            ],
+        )
+        for suffix in ("", "".join(chr(0x4E20 + i) for i in range(150))):
+            text = self.prompt(f"返信欄入力 REPLY node {suffix}？")
+            self.assertLess(text.index('"b"'), text.index('"a"'))
+            self.assertLess(text.index('"c"'), text.index('"b"'))
+            self.assertFalse(self.cli("pending"))
+
+    def test_linked_context_leaves_room_for_active_reviews(self):
+        self.linked()
+        for i in range(4):
+            text = self.prompt("今後は表示位置を直して。" * 12, turn_id=str(i))
+            self.assertLessEqual(len(text), 1900)
+        reviews = self.cli("pending")
+        self.assertEqual(len(reviews), 4)
+        self.assertIn(reviews[0]["token"], text)
+        self.assertIn("pending", text)
+        self.assertIn('"reply"', text)
+
+    def test_lookup_question_preserves_active_review(self):
+        self.linked()
+        self.prompt("今後は表示を下端に揃えて")
+        pending = self.cli("pending")
+        self.assertIn('"reply"', self.prompt("first missing の操作はどれ？"))
+        self.assertEqual(self.cli("pending"), pending)
+
+    def test_invalid_links_are_rejected_atomically(self):
+        ref, link = self.linked()
+        self.cli("save", data=[dict(self.item, key="other")])
+        other = {"key": "other", "version": self.cli("list")[0]["version"]}
+        bad_paths = [
+            "/abs",
+            "../outside",
+            "a/../b",
+            "a//b",
+            "./file",
+            "~/.config",
+            "C:/dir",
+            "x\\file",
+            "a/．．/x",
+            "a/secret=xyz",
+        ]
+        for invalid in [
+            *[{"paths": [p]} for p in bad_paths],
+            {"cases": "panel"},
+            {"cases": [3]},
+            {"signals": ["word"]},
+            {"signals": [[]]},
+            {"signals": [[" "]]},
+            {"signals": [["token=secret"]]},
+            {"signals": [["X" * 401]]},
+            {"cases": ["bad id"]},
+            {"shared": 1},
+            {"version": True},
+            {"prompt": "元の発言"},
+            {"version": ref["version"]},
+        ]:
+            self.cli("link", data=[ref, dict(other, **invalid)], fail=True)
+        for bad in ([], [link, ref], [None], [other] * 513):
+            self.cli("link", data=bad, fail=True)
+        self.assertTrue(self.cli("search", "--case", "panel"))
+        self.cli("link", data=[ref], cwd=self.b, fail=True)
+
+    def test_trace_keeps_attempts_independent_of_the_decision(self):
+        ref, _ = self.linked(shared=True)
+        common = dict(ref, case="panel")
+        run = dict(
+            common,
+            stage="run",
+            detail="初回の区切りを検査",
+            name="testPanel",
+            revision="rev-1",
+            evidence="log-17",
+            status="failed",
+            remaining="区切りが欠けた",
+        )
+        notes = [
+            dict(common, stage="shown", detail="初案前に判断を提示"),
+            dict(
+                common,
+                stage="applied",
+                detail="初回から区切りを描画",
+                check="初回起動で区切りを確認",
+                remaining="実機は未確認",
+            ),
+            dict(common, stage="test", detail="初回の区切りを検査", name="testPanel"),
+            run,
+            dict(
+                run,
+                revision="rev-2",
+                evidence="log-18",
+                status="passed",
+                remaining="実機は未確認",
+            ),
+            dict(
+                common,
+                stage="human",
+                source="user",
+                detail="本人が実機で区切りを確認",
+                evidence="feedback-7",
+                remaining="拡大表示は未確認",
+            ),
+        ]
+        self.assertEqual(self.cli("note", "job", data=notes[:1]), {"recorded": 1})
+        self.assertEqual([n["stage"] for n in self.cli("trace", "job")], ["shown"])
+        self.assertEqual(self.cli("note", "job", data=notes), {"recorded": 5})
+        self.assertEqual(self.cli("note", "job", data=notes), {"recorded": 0})
+        self.assertEqual(
+            self.cli("trace", "job"),
+            [dict(n, current=True, origin="operator") for n in notes],
+        )
+        self.assertFalse(self.cli("trace", "job", cwd=self.b))
+        self.assertFalse(self.cli("trace", "other"))
+        self.assertNotIn("log-17", self.prompt("first missing?"))
+        self.assertEqual(self.cli("list")[0]["count"], 1)
+        for state in ("accepted", "withdrawn"):
+            self.cli("save", data=[dict(self.item, shared=True, state=state)])
+            self.assertFalse(self.cli("search", "--case", "panel"))
+            self.assertFalse(self.cli("search", "missing"))
+            self.cli("link", data=[ref], fail=True)
+            self.cli("note", "job", data=notes[:1], fail=True)
+            self.assertEqual(
+                self.cli("trace", "job"),
+                [dict(n, current=False, origin="operator") for n in notes],
+            )
+
+    def test_same_key_shared_and_local_have_separate_links_and_history(self):
+        self.cli(
+            "save",
+            data=[self.item, dict(self.item, shared=True, rule="表示の幅を保つ")],
+        )
+        rows = {r["shared"]: r for r in self.cli("list")}
+        local = {"key": "reply", "version": rows[False]["version"]}
+        shared = dict(local, shared=True)
+        self.cli(
+            "link", data=[dict(local, cases=["panel"]), dict(shared, cases=["list"])]
+        )
+        self.assertEqual(self.cli("search", "--case", "panel"), [rows[False]])
+        self.assertEqual(self.cli("search", "--case", "list"), [rows[True]])
+        note = dict(local, stage="shown", detail="初案で表示", case="panel")
+        self.cli("note", "job", data=[note])
+        self.cli("save", data=[dict(self.item, state="withdrawn")])
+        self.assertFalse(self.cli("trace", "job")[0]["current"])
+        self.assertFalse(self.cli("search", "--case", "panel"))
+        self.cli("link", data=[shared, local], fail=True)
+        self.assertEqual(self.cli("search", "--case", "list"), [rows[True]])
+        self.cli(
+            "note", "job", data=[dict(note, shared=True, case="list"), note], fail=True
+        )
+        self.assertEqual(len(self.cli("trace", "job")), 1)
+
+    def test_input_bounds_and_inert_text(self):
+        ref, link = self.linked()
+        for option, query in (("--case", "../panel"), ("--path", "/src/Pane.swift")):
+            self.cli("search", option, query, fail=True)
+        self.cli("link", data=[dict(link, signals=[["word"] * 9])], fail=True)
+        self.cli("link", data=[dict(link, cases=["a"] * 33)], fail=True)
+        self.cli("link", data=[dict(link, paths=["X" * (1024 * 1024)])], fail=True)
+        note = dict(
+            ref, stage="shown", detail="候補 $(touch unexpected) を表示", case="panel"
+        )
+        self.cli("note", "job", data=[note])
+        self.assertEqual(self.cli("trace", "job")[0]["detail"], note["detail"])
+        self.assertFalse((self.a / "unexpected").exists())
+
+    def test_trace_rejects_incomplete_or_fabricated_claims(self):
+        ref, _ = self.linked(state="trial")
+        first = dict(ref, case="panel", stage="shown", detail="判断を候補として提示")
+        run = dict(
+            first,
+            stage="run",
+            detail="初回描画を検査",
+            name="testPanel",
+            revision="rev-1",
+            evidence="log-17",
+            status="passed",
+            remaining="実機は未確認",
+        )
+        for bad in [
+            dict(
+                first, stage="applied", check="初回表示を確認", remaining="実機は未確認"
+            ),
+            dict(first, stage="test"),
+            dict(first, stage="unknown"),
+            dict(
+                first,
+                stage="human",
+                source="agent",
+                evidence="note-7",
+                remaining="拡大表示は未確認",
+            ),
+            dict(first, status="passed"),
+            dict(first, case=""),
+            dict(first, case="other"),
+            dict(first, version=True),
+            dict(first, detail="正しい。"),
+            dict(run, status="correct"),
+            dict(run, detail="ＯＫ"),
+            dict(run, detail="OK?"),
+            dict(run, evidence="なし"),
+            dict(run, remaining=""),
+            dict(run, evidence="password=hidden"),
+            dict(run, name="OK"),
+            dict(run, revision="未確認"),
+            dict(run, evidence="not run"),
+            dict(run, evidence="success"),
+            dict(run, evidence="unknown"),
+            *[
+                {k: v for k, v in run.items() if k != field}
+                for field in ("revision", "evidence", "remaining", "status")
+            ],
+        ]:
+            self.cli("note", "task", data=[first, bad], fail=True)
+        self.cli("note", "secret=xyz", data=[first], fail=True)
+        self.assertFalse(self.cli("trace", "task"))
+        self.assertNotIn(
+            b"password=hidden", (self.root / "ledger.sqlite3").read_bytes()
+        )
+
+    def test_privacy_overrides_links_and_notes_for_this_turn(self):
+        ref, _ = self.linked()
+        first = dict(ref, case="panel", stage="shown", detail="候補を表示")
+        self.assertFalse(self.prompt("first missing は読み取り専用で"))
+        self.assertFalse(self.prompt("first missing を直して"))
+        self.cli("link", data=[ref], fail=True)
+        self.cli("note", "job", data=[first], fail=True)
+        self.assertFalse(self.cli("trace", "job"))
+        self.assertFalse(self.stop(last_assistant_message="初回描画に失敗した。"))
+        self.assertIn("reply", self.prompt("first missing?", turn_id="2"))
+        self.assertEqual(self.cli("note", "job", data=[first]), {"recorded": 1})
+
     def test_question(self):
         self.assertFalse(self.prompt("今日は何日？"))
         self.assertFalse(self.prompt("どうして処理が遅いの？"))
