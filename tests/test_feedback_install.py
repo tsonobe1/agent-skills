@@ -1,10 +1,10 @@
+import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
-
+from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -66,6 +66,72 @@ class FeedbackInstallTests(unittest.TestCase):
             for host in (".claude", ".grok"):
                 self.assertFalse(os.path.lexists(self.home / host / "skills/feedback-ledger"))
                 self.assertFalse((self.home / host / "hooks/feedback").exists())
+
+    def test_installed_hooks_keep_both_points_through_retry_and_sync(self):
+        self.sync("--feedback")
+
+        def invoke(*args, payload=None, fail=False):
+            process = subprocess.run(
+                ["/usr/bin/python3", "-I", str(self.runtime / "feedback.py"), *args],
+                input=json.dumps(payload),
+                cwd=self.home,
+                text=True,
+                capture_output=True,
+                env=dict(
+                    os.environ, HOME=str(self.home), CODEX_THREAD_ID="local-probe"
+                ),
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(process.returncode != 0, fail, process.stderr)
+            if not fail:
+                return json.loads(process.stdout)
+
+        turn = {"session_id": "local-probe", "turn_id": "t", "cwd": str(self.home)}
+        prompt = dict(
+            turn,
+            hook_event_name="UserPromptSubmit",
+            prompt="今後は返信欄を固定して。後ろのボタンも押せないようにして。",
+        )
+        invoke("hook", payload=prompt)
+        (pending,) = invoke("pending")
+        self.assertEqual([p["area"] for p in pending["points"]], ["ui", "ui"])
+        token = pending["token"]
+        first = {
+            "key": "position",
+            "rule": "入力位置を保つ",
+            "area": "ui",
+            "state": "accepted",
+        }
+        second = dict(first, key="click", rule="背後への押下を止める")
+        invoke("record", token, payload=[first], fail=True)
+        self.assertEqual(invoke("list"), [])
+        stop = dict(turn, hook_event_name="Stop")
+        self.assertEqual(invoke("hook", payload=stop)["decision"], "block")
+        self.sync("--feedback")
+        payload = {
+            "items": [first, second],
+            "points": [{"id": 1, "key": "position"}, {"id": 2, "key": "click"}],
+        }
+        self.assertEqual(invoke("record", token, payload=payload), {"recorded": 2})
+        self.assertEqual(invoke("hook", payload=dict(stop, stop_hook_active=True)), {})
+        self.assertEqual(invoke("pending"), [])
+        context = invoke(
+            "hook", payload=dict(prompt, session_id="next", prompt="返信欄の仕様は？")
+        )
+        notes = context["hookSpecificOutput"]["additionalContext"]
+        for item in [first, second]:
+            self.assertIn(item["rule"], notes)
+        invoke(
+            "hook",
+            payload=dict(
+                prompt, turn_id="private", prompt="記録しないで。今後はボタンを消して。"
+            ),
+        )
+        self.assertEqual(invoke("pending"), [])
+        self.assertCountEqual(
+            [row["key"] for row in invoke("list")], ["position", "click"]
+        )
 
     def test_unmanaged_file_is_not_replaced(self):
         self.runtime.mkdir(parents=True)

@@ -7,12 +7,10 @@ import re
 import sqlite3
 import subprocess
 import sys
-import uuid
-from pathlib import Path
 
 os.umask(0o077)
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ledger import FAILURE, Ledger, batch
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ledger import FAILURE, Ledger
 
 CLI = "/usr/bin/python3 -I ~/.codex/hooks/feedback/feedback.py"
 RETRY = "[feedback-ledger:review]"
@@ -33,7 +31,7 @@ TOPICS = {
     "failure": FAILURE,
 }
 DIRECTIVE = re.compile(
-    r"して[。！!\s]*$|しよう|にする|振り返|蓄積|再発防止|二度と|今度から|統一|\b(avoid|ensure|keep|fix|remember|prevent|must|should)\b",
+    r"(?:して|置いて)[。！!\s]*$|しよう|にする|振り返|蓄積|再発防止|二度と|今度から|統一|\b(avoid|ensure|keep|fix|remember|prevent|must|should)\b",
     re.IGNORECASE,
 )
 
@@ -55,28 +53,72 @@ def should_review(prompt, topics):
     )
 
 
+def split_points(text, *, topics=(), report=False):
+    parts = re.split(
+        r"[。！？!?\n①-⑳；]+|[.;](?=\s|$)|(?<=[てし])[、,]|、(?=また|次に|それと)|"
+        r"\band\s+(?=always|never|avoid|keep|fix|prevent|ensure)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    for part, sentence in enumerate((s for s in parts if s.strip()), 1):
+        if report and not re.search(
+            r"失敗し(?:た|[、ま]|$)|が原因|再発した|不具合を|見落として|再発防止|failed to|root cause|regression in",
+            sentence,
+            re.IGNORECASE,
+        ):
+            continue
+        areas = categories(sentence)
+        if report:
+            areas.add("failure")
+        elif not areas and len(topics) == 1 and DIRECTIVE.search(sentence):
+            areas = topics
+        for area in sorted(areas):
+            yield part, area
+
+
 def instructions(p):
     expected = ", ".join(p["expected"]) or "分類指定なし"
+    points = " ".join(
+        f"{x['id']}={x['area']}@{'報告' if x.get('report') else ''}{x['source']}.{x['part']}"
+        for x in p["points"][:10]
+    )
+    if len(p["points"]) > 10:
+        points += f" 全{len(p['points'])}件は pending で確認"
     return (
         f"~/.codex/skills/feedback-ledger/SKILL.md を読み、{CLI} record {p['token']} "
-        f"に全件を標準入力。確認対象 [{expected}]。各分類の判断をJSON配列で、"
-        '対象外があれば {"items":[],"skipped":{"対象分類":"理由"}} で渡す。'
-        "failure は rule または check に「失敗」等の記述と具体的な再発防止の check が必要。部分保存は不可。"
+        f"に全件を標準入力。確認対象 [{expected}]。指摘 id=分類@発言.文 [{points}]。"
+        "元の発言と追記を別に読み直し、漏れは track で補う。"
+        "同じ分類の複数件は points に番号別の判断、保留、除外、統合理由を指定。"
+        "既存と途中保存は track でキーを指定して key と version を照合。新規は items。"
+        "failure は「失敗」等と条件・症状を明記。原因を推測で埋めず、check に再現操作→期待結果。"
     )
 
 
+def git_executable():
+    # The developer-tools shim can exhaust the timeout locating the active Xcode a second time.
+    developer = os.path.dirname(sys.executable)
+    if developer in (
+        "/Applications/Xcode.app/Contents/Developer/usr/bin",
+        "/Library/Developer/CommandLineTools/usr/bin",
+    ):
+        git = os.path.join(developer, "git")
+        if os.access(git, os.X_OK):
+            return git
+    return "/usr/bin/git"
+
+
 def project(cwd):
-    root = Path(cwd).resolve()
+    root = os.path.realpath(cwd)
     try:
         out = subprocess.check_output(
-            ["/usr/bin/git", "rev-parse", "--git-common-dir"],
+            [git_executable(), "rev-parse", "--git-common-dir"],
             cwd=root,
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2,
             env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
         )
-        root = (root / out.rstrip("\n")).resolve()
+        root = os.path.realpath(os.path.join(root, out.rstrip("\n")))
     except subprocess.CalledProcessError:
         pass
     return hashlib.sha256(os.fsencode(root)).hexdigest()
@@ -119,8 +161,14 @@ def ranked(rows, prompt):
 
 def context(rows, prompt):
     lines = []
-    size = 0
+    remaining = 1900
+    minimum = len('["", "案件", "", "", "", "", 0, 0]')
     for r in ranked(rows, prompt):
+        if remaining < minimum:
+            break
+        # Escaping can only lengthen a row. A shorter row may still fit.
+        if minimum + len(r["rule"]) + len(r["check"]) > remaining:
+            continue
         line = json.dumps(
             [
                 r["key"],
@@ -130,13 +178,14 @@ def context(rows, prompt):
                 r["rule"],
                 r["check"],
                 r["count"],
+                r["version"],
             ],
             ensure_ascii=False,
         )
-        if size + len(line) > 1900:
+        if len(line) > remaining:
             continue
         lines.append(line)
-        size += len(line) + 1
+        remaining -= len(line) + 1
     if len(lines) < len(rows):
         lines.append(
             f"全{len(rows)}件中{len(lines)}件。関連分は {CLI} search '操作名や症状' で確認。"
@@ -152,17 +201,23 @@ def event(db, e):
     if kind == "Stop" and e.get("stop_hook_active"):
         return {}
     scope = project(e["cwd"])
+
+    def digest(text):
+        message = e.get("message_id") or e.get("event_id")
+        return hashlib.sha256(
+            json.dumps([scope, session, turn, kind, message, text]).encode()
+        ).digest()
+
     if kind == "Stop":
         report = e.get("last_assistant_message") or ""
-        evidence = set()
-        for sentence in re.split(r"[。！？!\n]", report):
-            if re.search(
-                r"失敗した|失敗し[、ま]|が原因|再発した|不具合を|見落として|再発防止|failed to|root cause|regression in",
-                sentence,
-                re.IGNORECASE,
-            ):
-                evidence |= categories(sentence) | {"failure"}
-        db.review_report(scope, session, turn, evidence)
+        db.open_turn(
+            scope,
+            session,
+            turn,
+            parts=list(split_points(report, report=True)),
+            delivery=digest(report),
+            report=True,
+        )
         for p in db.pending(scope, session):
             if p["turn"] == turn:
                 return {
@@ -193,11 +248,18 @@ def event(db, e):
         prompt,
         re.IGNORECASE,
     )
-    if review or (task and not prompt.rstrip().endswith(("?", "？"))):
-        db.watch(scope, session, turn)
     if review or (topics and any(p["turn"] == turn for p in pending)):
-        db.open_turn(scope, session, turn, topics)
+        db.open_turn(
+            scope,
+            session,
+            turn,
+            topics,
+            list(split_points(prompt, topics=topics)),
+            digest(prompt),
+        )
         pending = db.pending(scope, session)
+    elif task and not prompt.rstrip().endswith(("?", "？")):
+        db.watch(scope, session, turn)
     for p in sorted(pending, key=lambda row: row["turn"] != turn)[:4]:
         if p["turn"] == turn:
             notes.append("今回の指摘を終了前に確認。" + instructions(p))
@@ -210,7 +272,7 @@ def event(db, e):
     if data:
         notes.extend(
             [
-                "初案から反映。順にキー、範囲、分類、状態、判断、検証、記録回数。trial は未決。",
+                "初案から反映。順にキー、範囲、分類、状態、判断、検証、記録回数、版。trial は未決。",
                 data,
             ]
         )
@@ -243,6 +305,7 @@ def main(args):
         return
     db = Ledger()
     scope = project(os.getcwd())
+    session = os.getenv("CODEX_THREAD_ID") or None
     if args == ["list"]:
         result = db.rules(scope)
     elif len(args) == 2 and args[0] == "search" and args[1].strip():
@@ -256,24 +319,16 @@ def main(args):
             )
         ][:20]
     elif args == ["pending"]:
-        result = db.pending(scope)
-    elif args == ["save"] or (len(args) == 2 and args[0] == "record"):
-        items = json.load(sys.stdin)
-        if args == ["save"]:
-            rows, skipped = batch(items)
-            if skipped:
-                raise ValueError("skipped は record 専用です")
-            if not rows:
-                raise ValueError("save needs a decision")
-            token = db.open_turn(
-                scope, os.getenv("CODEX_THREAD_ID") or "local", uuid.uuid4().hex
-            )
-        else:
-            token = args[1]
-        result = {"recorded": db.record(token, items)}
+        result = db.pending(scope, session)
+    elif len(args) == 2 and args[0] == "track":
+        result = db.track(args[1], json.load(sys.stdin), scope, session)
+    elif args == ["save"]:
+        result = {"recorded": db.save(json.load(sys.stdin), scope, session or "local")}
+    elif len(args) == 2 and args[0] == "record":
+        result = {"recorded": db.record(args[1], json.load(sys.stdin), scope, session)}
     else:
         raise SystemExit(
-            "list | search TEXT | pending | save < items.json | record TOKEN < items.json | hook"
+            "list | search TEXT | pending | save < items.json | track TOKEN < points.json | record TOKEN < items.json | hook"
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -281,5 +336,7 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except ValueError as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit("案件を特定できず、判断を読み書きしませんでした。") from exc
+    except (ValueError, TypeError) as exc:
         raise SystemExit(str(exc)) from exc
